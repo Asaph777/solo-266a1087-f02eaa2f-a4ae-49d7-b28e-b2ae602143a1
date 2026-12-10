@@ -1,13 +1,69 @@
 services:
-  shard-reloc:
+  # Old volume store: active backend on first boot, holds 0..7 volumes.
+  store-legacy:
     build: .
     image: shard-reloc:local
-    container_name: shard-reloc
+    container_name: store-legacy
+    environment:
+      ROLE: store-legacy
+      STORE_NAME: store-legacy
+      PORT: "8001"
+    networks:
+      - shardnet
+    restart: unless-stopped
+    healthcheck:
+      test:
+        - CMD
+        - python3
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8001/store/health', timeout=2)"
+      interval: 10s
+      timeout: 3s
+      start_period: 4s
+      retries: 3
+
+  # New volume store: independent eight-volume pool, no shared data with old.
+  store-new:
+    build: .
+    image: shard-reloc:local
+    container_name: store-new
+    environment:
+      ROLE: store-new
+      STORE_NAME: store-new
+      PORT: "8001"
+    networks:
+      - shardnet
+    restart: unless-stopped
+    healthcheck:
+      test:
+        - CMD
+        - python3
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8001/store/health', timeout=2)"
+      interval: 10s
+      timeout: 3s
+      start_period: 4s
+      retries: 3
+
+  # Web service: one PID throughout, defaults to the legacy store and can cut
+  # over to the new store online without restarting.
+  shard-web:
+    build: .
+    image: shard-reloc:local
+    container_name: shard-web
+    depends_on:
+      - store-legacy
+      - store-new
     ports:
       - "8000:8000"
     environment:
+      ROLE: web
       PORT: "8000"
-      HOST: "0.0.0.0"
+      LEGACY_STORE_URL: http://store-legacy:8001
+      NEW_STORE_URL: http://store-new:8001
+      LOADTEST_URL: http://shard-loadtest:8002
+    networks:
+      - shardnet
     restart: unless-stopped
     healthcheck:
       test:
@@ -17,5 +73,25 @@ services:
         - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=2)"
       interval: 10s
       timeout: 3s
-      start_period: 5s
+      start_period: 6s
       retries: 3
+
+  # Independent load tester: concurrent moves, shard byte pulls, idempotent
+  # retries against the web service.
+  shard-loadtest:
+    build: .
+    image: shard-reloc:local
+    container_name: shard-loadtest
+    depends_on:
+      - shard-web
+    environment:
+      ROLE: loadtest
+      PORT: "8002"
+      WEB_URL: http://shard-web:8000
+    networks:
+      - shardnet
+    restart: unless-stopped
+
+networks:
+  shardnet:
+    driver: bridge

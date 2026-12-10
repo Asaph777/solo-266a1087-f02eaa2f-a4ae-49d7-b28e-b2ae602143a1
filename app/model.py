@@ -1,6 +1,7 @@
 """Shared types for the shard relocation service."""
 from __future__ import annotations
 
+import base64
 import hashlib
 import uuid
 from dataclasses import dataclass
@@ -99,6 +100,97 @@ class Pool:
             "total_sha256": self.total_sha(),
             "shard_count": len(self._shards),
         }
+
+    # ----------------------------------------------------- cutover transport
+    def placement_map(self) -> Dict[str, int]:
+        """Shard id -> volume index, derived from the current placement."""
+        placed: Dict[str, int] = {}
+        for index, vol in enumerate(self.volumes):
+            for sid in vol:
+                placed[sid] = index
+        return placed
+
+    def export_state(self) -> dict:
+        """Full transportable state: shard payloads plus their placement.
+
+        Shard bytes are base64-encoded so the whole document travels as JSON.
+        A store receiving it can rebuild an identical, independent pool.
+        """
+        shards = []
+        for sid in sorted(self._shards):
+            shard = self._shards[sid]
+            shards.append({
+                "id": sid,
+                "data_b64": base64.b64encode(shard.data).decode("ascii"),
+                "size": shard.size,
+                "sha256": shard.sha,
+            })
+        placement = {sid: vol for sid, vol in sorted(self.placement_map().items())}
+        return {
+            "volume_count": VOLUME_COUNT,
+            "shards": shards,
+            "placement": placement,
+            "total_bytes": self.total_bytes(),
+            "total_sha256": self.total_sha(),
+        }
+
+    @classmethod
+    def from_state(cls, state: dict) -> "Pool":
+        """Rebuild a pool from :meth:`export_state` after validating it.
+
+        Raises ``ValueError`` if a payload hash mismatches, a shard is placed
+        on an out-of-range volume, any shard is missing or duplicated, or the
+        pool-wide byte count / SHA-256 does not match the advertised totals.
+        """
+        if not isinstance(state, dict):
+            raise ValueError("snapshot must be an object")
+        if state.get("volume_count") != VOLUME_COUNT:
+            raise ValueError("volume_count mismatch")
+        pool = cls()
+        raw_shards = state.get("shards")
+        if not isinstance(raw_shards, list) or not raw_shards:
+            raise ValueError("snapshot contains no shards")
+        seen_ids: set = set()
+        for item in raw_shards:
+            sid = item.get("id")
+            if not isinstance(sid, str) or not sid or sid in seen_ids:
+                raise ValueError("duplicate or invalid shard id")
+            seen_ids.add(sid)
+            try:
+                data = base64.b64decode(item["data_b64"], validate=True)
+            except (KeyError, ValueError) as exc:
+                raise ValueError("invalid shard payload for %s" % sid) from exc
+            shard = Shard(sid, data)
+            if item.get("sha256") and item["sha256"] != shard.sha:
+                raise ValueError("sha256 mismatch for shard %s" % sid)
+            if item.get("size") is not None and item["size"] != shard.size:
+                raise ValueError("size mismatch for shard %s" % sid)
+            pool.add(shard)
+
+        placement = state.get("placement")
+        if not isinstance(placement, dict):
+            raise ValueError("placement must be an object")
+        if set(placement) != seen_ids:
+            raise ValueError("placement must cover every shard exactly once")
+        for sid, vol in placement.items():
+            if not isinstance(vol, int) or isinstance(vol, bool) \
+                    or not (0 <= vol < VOLUME_COUNT):
+                raise ValueError("volume out of range for shard %s" % sid)
+            pool.add_to(vol, sid)
+
+        if pool.placement_map() and len(pool.placement_map()) != len(seen_ids):
+            raise ValueError("each shard must exist on exactly one volume")
+        if state.get("total_bytes") is not None \
+                and state["total_bytes"] != pool.total_bytes():
+            raise ValueError("total_bytes mismatch")
+        if state.get("total_sha256") is not None \
+                and state["total_sha256"] != pool.total_sha():
+            raise ValueError("total_sha256 mismatch")
+        return pool
+
+    def shard_bytes(self, shard_id: str) -> Optional[bytes]:
+        shard = self._shards.get(shard_id)
+        return None if shard is None else shard.data
 
 
 _MAGIC_WORDS = [

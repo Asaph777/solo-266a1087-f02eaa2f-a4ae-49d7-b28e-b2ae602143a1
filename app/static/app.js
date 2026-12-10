@@ -11,6 +11,7 @@ const state = {
   movedShards: new Set(),
   initialPlacement: null,
   pollTimer: null,
+  loadtestPoll: null,
 };
 
 // ------------------------------------------------------------------ helpers
@@ -117,6 +118,7 @@ function renderStatus(st) {
   $("queued-count").textContent = st.queued_count;
   $("slotbar-fill").style.width = Math.min(100, (st.slots.used / st.slots.total) * 100) + "%";
   $("diag-stamp").textContent = new Date().toLocaleTimeString();
+  renderStoreState(st);
 
   renderDeadlocks(st.deadlocks);
   renderOutside(st.outside);
@@ -128,6 +130,16 @@ function renderStatus(st) {
   const busy = st.incomplete_count > 0 || st.queued_count > 0;
   $("disable-btn").disabled = !st.hotfix_enabled || busy;
   $("disable-btn").title = (st.hotfix_enabled && busy) ? "有在途或排队请求时禁止撤除热修" : "";
+}
+
+function renderStoreState(st) {
+  $("active-store").textContent = st.active_store || "—";
+  $("standby-store").textContent = st.standby_store || "（无）";
+  $("switch-count").textContent = String(st.switch_count || 0);
+  $("store-stamp").textContent = st.switching ? "切换中…" : new Date().toLocaleTimeString();
+  const card = $("active-store-card");
+  card.classList.toggle("live", !st.switching);
+  card.classList.toggle("switching", !!st.switching);
 }
 
 function renderDeadlocks(deadlocks) {
@@ -244,15 +256,20 @@ async function submitRequest() {
   const src = Number($("src-volume").value);
   const dst = Number($("dst-volume").value);
   const shard = $("shard-input").value.trim();
+  const idemKey = $("idem-input").value.trim();
+  const payload = { src: src, dst: dst, shard: shard };
+  if (idemKey) payload.idem_key = idemKey;
   $("submit-btn").disabled = true;
   try {
     const res = await api("/api/request", {
       method: "POST",
-      body: JSON.stringify({ src: src, dst: dst, shard: shard }),
+      body: JSON.stringify(payload),
     });
     if (res.status) renderStatus(res.status);
     if (res.pool) { renderVolumes(res.pool); renderInvariants(res.pool.invariants); }
-    if (res.state === "done" || res.moved) {
+    if (res.idem_replayed) {
+      note("幂等重发：返回原单号 " + res.request_id + "，未重复搬移。", "ok");
+    } else if (res.state === "done" || res.moved) {
       state.movedShards.add(shard);
       note("已搬移 " + shard + "：卷" + src + " → 卷" + dst + "（" + res.request_id + "）", "ok");
     } else if (res.state === "rejected") {
@@ -271,6 +288,8 @@ async function submitRequest() {
       SHARD_NOT_ON_SOURCE: "执行时源卷无该分片",
       SHARD_ALREADY_AT_DESTINATION: "分片已在目标卷",
       BAD_REQUEST: "参数不完整",
+      IDEMPOTENCY_CONFLICT: "同幂等键参数冲突",
+      STORE_SWITCHING: "正在切换卷仓，请重试",
     };
     note("拒收（" + (labels[payload.error] || payload.error || err.message) + "），两卷未改动", "err");
     await refresh();
@@ -384,6 +403,153 @@ function buildVolumeSelects() {
   $("dst-volume").value = "1";
 }
 
+function storeNote(text, kind) {
+  const msg = $("store-msg");
+  msg.textContent = text;
+  msg.className = "msg " + (kind || "");
+}
+
+async function switchStore() {
+  if (!confirm("在线切换到备用卷仓？服务 PID 不变，切换期间有效请求会等待/自动重试。")) return;
+  const btn = $("switch-btn");
+  btn.disabled = true;
+  storeNote("正在同步并切换卷仓…", "warn");
+  const pidBefore = state.pid;
+  try {
+    const res = await api("/api/store/switch", { method: "POST" });
+    if (res.status) renderStatus(res.status);
+    if (res.pool) { renderVolumes(res.pool); renderInvariants(res.pool.invariants); }
+    $("switch-elapsed").textContent = res.elapsed_seconds.toFixed(6) + " s";
+    const pidOk = res.pid_before === res.pid_after && res.pid_after === pidBefore;
+    storeNote("已切到 " + res.to_store + "（PID " + res.pid_after +
+      (pidOk ? " 不变" : " 变化！") + "），" + res.shard_count +
+      " 片逐片核对" + (res.readback_verify.ok ? "全部通过 ✓" : "存在差异！"), "ok");
+    await refresh();
+    loadReconcile();
+  } catch (err) {
+    const p = err.payload || {};
+    storeNote("切换失败，留用旧仓：" + (p.error || err.message) +
+      (p.detail ? "（" + p.detail + "）" : ""), "err");
+    await refresh();
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+function renderReceipt(receipt) {
+  const box = $("loadtest-receipt");
+  box.textContent = "";
+  if (!receipt) {
+    box.appendChild(el("div", "empty", "暂无回执"));
+    return;
+  }
+  const card = el("div", "card " + (receipt.ok ? "ok-card" : "bad-card"));
+  const head = el("div", "head");
+  head.appendChild(el("span", "rid", receipt.ok ? "回执：全部通过 ✓" : "回执：存在失败"));
+  head.appendChild(el("span", "tag", "结束于卷仓 " + receipt.active_store_at_end));
+  card.appendChild(head);
+  const summary = el("div", "chain");
+  const lines = [
+    "工作线程 " + receipt.workers + " · 搬移尝试 " + receipt.move_attempts +
+      " · 成功 " + receipt.moves_done + " · 拒收 " + receipt.move_rejected,
+    "切换中 503 自动重试 " + receipt.switch_retries + " 次 · 用时 " +
+      receipt.elapsed_seconds + " s",
+    "分片字节核对 " + receipt.shard_checks_ok + "/" + receipt.shard_checks.length +
+      " · 幂等重放 " + receipt.idem_replay_ok + "/" + receipt.idem_replays +
+      " · 冲突识别 " + receipt.idem_conflicts_ok + "/" + receipt.idem_replays,
+  ];
+  for (const line of lines) summary.appendChild(el("div", "row", line));
+  card.appendChild(summary);
+  if (receipt.failures && receipt.failures.length) {
+    card.appendChild(el("div", "msg err", "失败 " + receipt.failures.length + " 笔"));
+  }
+  box.appendChild(card);
+}
+
+async function runLoadTest() {
+  const btn = $("loadtest-btn");
+  btn.disabled = true;
+  try {
+    const res = await api("/api/loadtest/run", { method: "POST", body: "{}" });
+    storeNote("压测已启动：" + res.workers + " 线程 × " + res.moves_per_worker + " 笔/线程", "warn");
+    pollLoadTest();
+  } catch (err) {
+    storeNote("压测启动失败：" + ((err.payload && err.payload.error) || err.message), "err");
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function pollLoadTest() {
+  if (state.loadtestPoll) clearInterval(state.loadtestPoll);
+  state.loadtestPoll = setInterval(async () => {
+    try {
+      const body = await api("/api/loadtest/receipt");
+      if (!body.running) {
+        clearInterval(state.loadtestPoll);
+        state.loadtestPoll = null;
+        renderReceipt(body.receipt);
+        if (body.receipt) {
+          storeNote(body.receipt.ok ? "压测完成：零失败，字节与幂等核对通过 ✓" : "压测完成但存在失败",
+            body.receipt.ok ? "ok" : "err");
+        }
+      } else {
+        renderReceipt(body.receipt);
+        storeNote("压测进行中…", "warn");
+      }
+    } catch (_) { /* keep polling */ }
+  }, 700);
+}
+
+function renderReconcile(recon) {
+  const box = $("reconcile");
+  box.textContent = "";
+  const inv = recon.invariants || {};
+  const card = el("div", "card " + (recon.ok ? "ok-card" : "bad-card"));
+  const head = el("div", "head");
+  head.appendChild(el("span", "rid", recon.ok ? "对账通过 ✓" : "对账异常"));
+  head.appendChild(el("span", "tag", "卷仓 " + recon.active_store));
+  card.appendChild(head);
+  const chain = el("div", "chain");
+  const sw = recon.last_switch;
+  chain.appendChild(el("div", "row",
+    "总字节 " + inv.total_bytes + " · 总分片 " + inv.shard_count +
+    " · 单份放置 " + (inv.unique_placement ? "是" : "否")));
+  chain.appendChild(el("div", "row",
+    "SHA-256 " + String(inv.total_sha256).slice(0, 24) + "…"));
+  if (sw) {
+    chain.appendChild(el("div", "row",
+      "上次切换 " + sw.from_store + " → " + sw.to_store + " · 用时 " +
+      sw.elapsed_seconds + " s · 切换序号 " + (recon.switch_count)));
+  }
+  card.appendChild(chain);
+  box.appendChild(card);
+
+  // Per-shard rows grouped by volume.
+  const grid = el("div", "recon-grid");
+  for (const vol of recon.volumes || []) {
+    const col = el("div", "recon-vol");
+    col.appendChild(el("div", "recon-head", "卷 " + vol.volume + "（" + vol.shards.length + " 片）"));
+    for (const shard of vol.shards) {
+      const row = el("div", "recon-row");
+      row.appendChild(el("span", "rid", shard.id));
+      row.appendChild(el("span", "meta", String(shard.size) + " B · " + shard.sha256.slice(0, 12) + "…"));
+      col.appendChild(row);
+    }
+    grid.appendChild(col);
+  }
+  box.appendChild(grid);
+}
+
+async function loadReconcile() {
+  try {
+    const recon = await api("/api/reconcile");
+    renderReconcile(recon);
+  } catch (err) {
+    storeNote("对账失败：" + err.message, "err");
+  }
+}
+
 async function loadSamples() {
   const data = await api("/api/samples");
   state.samples = data.samples;
@@ -410,16 +576,24 @@ async function init() {
   $("disable-btn").addEventListener("click", disableHotfix);
   $("dispatch-btn").addEventListener("click", dispatch);
   $("reset-btn").addEventListener("click", resetAll);
+  $("switch-btn").addEventListener("click", switchStore);
+  $("loadtest-btn").addEventListener("click", runLoadTest);
+  $("reconcile-btn").addEventListener("click", loadReconcile);
   $("shard-input").addEventListener("keydown", (e) => { if (e.key === "Enter") submitRequest(); });
   try {
     const health = await api("/api/health");
     state.hotfix = health.hotfix_enabled;
     $("pid-value").textContent = health.pid;
+    $("active-store").textContent = health.active_store;
+    $("standby-store").textContent = health.standby_store || "（无）";
+    $("switch-count").textContent = String(health.switch_count || 0);
   } catch (err) {
     note("无法连接服务：" + err.message, "err");
   }
   await loadSamples();
   await refresh();
+  loadReconcile();
+  pollLoadTest();
   startPolling();
 }
 

@@ -3,3 +3,5 @@ __pycache__/
 tests/
 .git/
 README.md
+.dockerignore
+docker-compose.yml

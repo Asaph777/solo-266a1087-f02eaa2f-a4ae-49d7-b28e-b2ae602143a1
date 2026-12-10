@@ -9,18 +9,55 @@
 <body>
   <header class="hero">
     <div>
-      <p class="eyebrow">单进程 · 0–7 号本地卷 · 固定工作槽</p>
-      <h1>分片调拨与原地热修</h1>
-      <p class="sub">复现互等死锁，观察只读诊断，在同一 PID 上原地启用热修。</p>
+      <p class="eyebrow">单进程 · 旧/新两套独立八卷仓 · 固定工作槽</p>
+      <h1>分片调拨、在线切仓与原地热修</h1>
+      <p class="sub">复现互等死锁，在线切到新仓（PID 不变、有效请求零失败），并发压测与逐笔对账。</p>
     </div>
     <div class="pid-card">
       <span class="label">进程 PID</span>
       <span id="pid-value" class="pid">—</span>
-      <span id="pid-note" class="hint">热修前后保持不变</span>
+      <span id="pid-note" class="hint">切仓与热修前后保持不变</span>
     </div>
   </header>
 
   <main>
+    <section class="panel store-panel">
+      <div class="panel-head">
+        <h2>卷仓与在线切换</h2>
+        <span id="store-stamp" class="stamp">—</span>
+      </div>
+      <div class="store-grid">
+        <div class="store-card" id="active-store-card">
+          <span class="k">当前卷仓</span>
+          <span id="active-store" class="v">—</span>
+        </div>
+        <div class="store-card">
+          <span class="k">备用卷仓</span>
+          <span id="standby-store" class="v">—</span>
+        </div>
+        <div class="store-card">
+          <span class="k">已切换次数</span>
+          <span id="switch-count" class="v">0</span>
+        </div>
+        <div class="store-card">
+          <span class="k">上次切换用时</span>
+          <span id="switch-elapsed" class="v">—</span>
+        </div>
+      </div>
+      <div class="actions">
+        <button id="switch-btn" class="primary">在线切到新仓</button>
+        <button id="loadtest-btn" class="hotfix">启动并发压测</button>
+        <button id="reconcile-btn" class="ghost">刷新对账</button>
+      </div>
+      <p id="store-msg" class="msg" role="status"></p>
+
+      <h3>压测确认回执 <small>并发搬移 · 分片字节 · 幂等重发</small></h3>
+      <div id="loadtest-receipt" class="list"><div class="empty">尚未运行</div></div>
+
+      <h3>对账 <small>新仓八卷分布与逐片 SHA-256</small></h3>
+      <div id="reconcile" class="list"><div class="empty">点击“刷新对账”</div></div>
+    </section>
+
     <section class="panel controls">
       <h2>提交调拨</h2>
       <div class="form-row">
@@ -36,6 +73,11 @@
           <datalist id="shard-list"></datalist>
         </label>
         <button id="submit-btn" class="primary">提交调拨</button>
+      </div>
+      <div class="form-row idem-row">
+        <label class="grow">幂等键（可选）
+          <input id="idem-input" placeholder="同键同参重发返原单号；异参报冲突" autocomplete="off">
+        </label>
       </div>
       <p id="form-msg" class="msg" role="status"></p>
 
