@@ -1,0 +1,94 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>分片调拨 · 原地热修</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <header class="hero">
+    <div>
+      <p class="eyebrow">单进程 · 0–7 号本地卷 · 固定工作槽</p>
+      <h1>分片调拨与原地热修</h1>
+      <p class="sub">复现互等死锁，观察只读诊断，在同一 PID 上原地启用热修。</p>
+    </div>
+    <div class="pid-card">
+      <span class="label">进程 PID</span>
+      <span id="pid-value" class="pid">—</span>
+      <span id="pid-note" class="hint">热修前后保持不变</span>
+    </div>
+  </header>
+
+  <main>
+    <section class="panel controls">
+      <h2>提交调拨</h2>
+      <div class="form-row">
+        <label>源卷
+          <select id="src-volume"></select>
+        </label>
+        <span class="arrow">→</span>
+        <label>目标卷
+          <select id="dst-volume"></select>
+        </label>
+        <label class="grow">分片号
+          <input id="shard-input" list="shard-list" placeholder="例如 S-00 或 A0" autocomplete="off">
+          <datalist id="shard-list"></datalist>
+        </label>
+        <button id="submit-btn" class="primary">提交调拨</button>
+      </div>
+      <p id="form-msg" class="msg" role="status"></p>
+
+      <div class="samples">
+        <h3>样例单</h3>
+        <div id="sample-buttons" class="sample-buttons"></div>
+      </div>
+
+      <div class="actions">
+        <button id="hotfix-btn" class="hotfix">启用热修</button>
+        <button id="disable-btn" class="ghost" disabled>撤除热修</button>
+        <button id="dispatch-btn" class="ghost">推进调度</button>
+        <button id="reset-btn" class="ghost danger">重置全部</button>
+      </div>
+      <p id="hotfix-msg" class="msg"></p>
+    </section>
+
+    <section class="panel diagnostics">
+      <div class="panel-head">
+        <h2>只读诊断</h2>
+        <span id="diag-stamp" class="stamp">未刷新</span>
+      </div>
+      <div class="stats">
+        <div class="stat"><span class="k">已占工作槽</span><span id="slot-used" class="v">—</span></div>
+        <div class="stat"><span class="k">在途持有</span><span id="incomplete-count" class="v">—</span></div>
+        <div class="stat"><span class="k">死锁环</span><span id="deadlock-count" class="v">—</span></div>
+        <div class="stat"><span class="k">排队请求</span><span id="queued-count" class="v">—</span></div>
+      </div>
+      <div class="slotbar"><div id="slotbar-fill"></div></div>
+
+      <h3>死锁环 <small>持有卷 → 等待卷</small></h3>
+      <div id="deadlock-list" class="list"></div>
+
+      <h3>环外受阻 / 持有中 <small>不在环内但无法推进</small></h3>
+      <div id="outside-list" class="list"></div>
+
+      <h3>等槽 / 等卷排队 <small>含等待时长</small></h3>
+      <div id="queue-list" class="list"></div>
+    </section>
+
+    <section class="panel pool">
+      <div class="panel-head">
+        <h2>卷与分片</h2>
+        <div class="invariants" id="invariants"></div>
+      </div>
+      <div id="volume-grid" class="volume-grid"></div>
+    </section>
+  </main>
+
+  <footer>
+    <span>同卷不并发读写 · 搬移后源卷移除、目标卷新增 · 全池字节与 SHA-256 守恒</span>
+  </footer>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
